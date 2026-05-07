@@ -279,3 +279,63 @@ int save_file_mmap(const char *path, const char *text, size_t text_len) {
            text_len, compressed_size);
     return 0;
 }
+
+/* io.c — implementación de save_rich_file */
+int save_rich_file(const char *path, const char *text, size_t text_len,
+                   const StyleEntry *styles, uint16_t style_count) {
+    /* 1. Comprimir texto en RAM */
+    size_t max_compressed = text_len * 2 + 2;
+    uint8_t *comp_buf = (uint8_t *)malloc(max_compressed);
+    if (!comp_buf) { perror("malloc comp_buf"); return -1; }
+
+    ssize_t comp_size = rle_compress((const uint8_t *)text, text_len,
+                                      comp_buf, max_compressed);
+    if (comp_size < 0) { free(comp_buf); return -1; }
+
+    /* 2. Construir RichHeader en RAM */
+    RichHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic           = MAGIC_NUMBER;
+    hdr.original_size   = (uint32_t)text_len;
+    hdr.compressed_size = (uint32_t)comp_size;
+    hdr.algorithm       = ALGO_RLE;
+    hdr.checksum        = compute_crc32(comp_buf, (size_t)comp_size);
+    hdr.style_count     = style_count;
+
+    /* 3. Calcular tamaño total = RichHeader + tabla de estilos + payload */
+    size_t styles_size = style_count * sizeof(StyleEntry);
+    size_t total_size  = sizeof(RichHeader) + styles_size + (size_t)comp_size;
+
+    /* 4. Buffer alineado a PAGE_SIZE para write() eficiente */
+    size_t aligned = ((total_size + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES)
+                     * PAGE_SIZE_BYTES;
+    uint8_t *write_buf = NULL;
+    if (posix_memalign((void **)&write_buf, PAGE_SIZE_BYTES, aligned) != 0) {
+        perror("posix_memalign"); free(comp_buf); return -1;
+    }
+    memset(write_buf, 0, aligned);
+
+    /* 5. Ensamblar: [RichHeader][StyleEntry...][payload] */
+    memcpy(write_buf, &hdr, sizeof(hdr));
+    if (styles && style_count > 0)
+        memcpy(write_buf + sizeof(hdr), styles, styles_size);
+    memcpy(write_buf + sizeof(hdr) + styles_size, comp_buf, (size_t)comp_size);
+    free(comp_buf);
+
+    /* 6. Un solo write() al kernel */
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC,
+                  S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    if (fd < 0) { perror("open"); free(write_buf); return -1; }
+
+    ssize_t written = write(fd, write_buf, total_size);
+    close(fd);
+    free(write_buf);
+
+    if (written < 0 || (size_t)written != total_size) {
+        perror("write rich"); return -1;
+    }
+
+    printf("[RICH] Guardado: %zu bytes texto, %u estilos → %zd bytes disco\n",
+           text_len, style_count, comp_size);
+    return 0;
+}

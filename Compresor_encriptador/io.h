@@ -48,4 +48,10 @@ ssize_t load_file(const char *path, char **out_text);
  */
 int save_file_mmap(const char *path, const char *text, size_t text_len);
 
+int save_rich_file(const char *path, const char *text, size_t text_len,
+                   const StyleEntry *styles, uint16_t style_count);
+
+ssize_t load_rich_file(const char *path, char **out_text,
+                        StyleEntry **out_styles, uint16_t *out_style_count);
+
 #endif /* IO_H */

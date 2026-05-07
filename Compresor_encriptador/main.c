@@ -13,15 +13,19 @@
  *   3. Guardar → compresión en RAM → write() al disco
  */
 
-#define MAX_PATH 256
+#define MAX_PATH    256
+#define MAX_STYLES   64  /* Máximo de StyleEntry por sesión */
 
 static void print_menu(void) {
     printf("\n=== EDITOR DE ARCHIVOS (OS Project) ===\n");
     printf("  [i] Insertar texto\n");
     printf("  [d] Borrar carácter (backspace)\n");
     printf("  [l] Leer/ver texto actual\n");
+    printf("  [c] Mover cursor (±N posiciones)\n");
+    printf("  [b] Marcar rango como Bold\n");
     printf("  [s] Guardar archivo (write + compresión)\n");
     printf("  [m] Guardar con mmap\n");
+    printf("  [r] Guardar con texto enriquecido (.rich)\n");
     printf("  [o] Abrir archivo\n");
     printf("  [q] Salir\n");
     printf("Opción: ");
@@ -39,8 +43,10 @@ static void print_text(const GapBuffer *gb) {
 }
 
 int main(void) {
-    GapBuffer gb;
-    char path[MAX_PATH] = {0};
+    GapBuffer  gb;
+    StyleEntry styles[MAX_STYLES];
+    uint16_t   style_count = 0;
+    char       path[MAX_PATH] = {0};
 
     if (gap_init(&gb) != 0) {
         fprintf(stderr, "Error inicializando editor\n");
@@ -48,18 +54,29 @@ int main(void) {
     }
 
     printf("Ruta del archivo (Enter para 'archivo.ed'): ");
-    fgets(path, MAX_PATH, stdin);
+    /* Verificar retorno de fgets — elimina warning -Wunused-result */
+    if (fgets(path, MAX_PATH, stdin) == NULL) {
+        fprintf(stderr, "Error leyendo ruta\n");
+        gap_free(&gb);
+        return 1;
+    }
     path[strcspn(path, "\n")] = '\0';
     if (strlen(path) == 0) {
         strncpy(path, "archivo.ed", MAX_PATH - 1);
+        path[MAX_PATH - 1] = '\0';
     }
 
-    int running = 1;
+    int  running = 1;
     char opcion;
 
     while (running) {
         print_menu();
-        scanf(" %c", &opcion);
+
+        /* Verificar retorno de scanf — elimina warning -Wunused-result */
+        if (scanf(" %c", &opcion) != 1) {
+            fprintf(stderr, "Error leyendo opción\n");
+            break;
+        }
         getchar(); /* consumir newline */
 
         switch (opcion) {
@@ -67,8 +84,11 @@ int main(void) {
         case 'i': {
             printf("Texto a insertar (Enter para terminar):\n");
             char linea[1024];
-            fgets(linea, sizeof(linea), stdin);
-            /* Insertar cada carácter al GapBuffer */
+            /* Verificar retorno de fgets */
+            if (fgets(linea, sizeof(linea), stdin) == NULL) {
+                fprintf(stderr, "Error leyendo texto\n");
+                break;
+            }
             for (size_t i = 0; i < strlen(linea); i++) {
                 if (gap_insert(&gb, linea[i]) != 0) {
                     fprintf(stderr, "Error insertando carácter\n");
@@ -87,6 +107,55 @@ int main(void) {
         case 'l':
             print_text(&gb);
             break;
+
+        case 'c': {
+            int delta;
+            printf("Delta (negativo=izquierda, positivo=derecha): ");
+            /* Verificar retorno de scanf */
+            if (scanf("%d", &delta) != 1) {
+                fprintf(stderr, "Error leyendo delta\n");
+                getchar();
+                break;
+            }
+            getchar();
+            gap_move_cursor(&gb, delta);
+            printf("[OK] Cursor movido %d posiciones. Posición actual: %zu\n",
+                   delta, gb.gap_start);
+            break;
+        }
+
+        case 'b': {
+            if (style_count >= MAX_STYLES) {
+                printf("[AVISO] Límite de %d estilos alcanzado.\n", MAX_STYLES);
+                break;
+            }
+            size_t start_pos, length;
+            printf("Posición inicio del estilo: ");
+            /* Verificar retorno de scanf */
+            if (scanf("%zu", &start_pos) != 1) {
+                fprintf(stderr, "Error leyendo posición\n");
+                getchar();
+                break;
+            }
+            printf("Longitud: ");
+            if (scanf("%zu", &length) != 1) {
+                fprintf(stderr, "Error leyendo longitud\n");
+                getchar();
+                break;
+            }
+            getchar();
+
+            styles[style_count].offset  = (uint32_t)start_pos;
+            styles[style_count].length  = (uint32_t)length;
+            styles[style_count].flags   = STYLE_BOLD;
+            styles[style_count].color_r = 0;
+            styles[style_count].color_g = 0;
+            styles[style_count].color_b = 0;
+            style_count++;
+            printf("[OK] Estilo Bold aplicado: posición %zu, largo %zu. "
+                   "Total estilos: %u\n", start_pos, length, style_count);
+            break;
+        }
 
         case 's': {
             size_t len;
@@ -120,6 +189,24 @@ int main(void) {
             break;
         }
 
+        case 'r': {
+            size_t len;
+            char *text = gap_get_text(&gb, &len);
+            if (!text) { fprintf(stderr, "Error obteniendo texto\n"); break; }
+
+            char rich_path[MAX_PATH];
+            snprintf(rich_path, MAX_PATH, "%s.rich", path);
+            printf("[Guardando con texto enriquecido en '%s'...]\n", rich_path);
+            if (save_rich_file(rich_path, text, len, styles, style_count) == 0) {
+                printf("[OK] Archivo enriquecido guardado. "
+                       "(%u estilo(s) almacenado(s))\n", style_count);
+            } else {
+                fprintf(stderr, "[ERROR] Fallo al guardar archivo enriquecido.\n");
+            }
+            free(text);
+            break;
+        }
+
         case 'o': {
             char *text = NULL;
             printf("[Abriendo '%s'...]\n", path);
@@ -128,13 +215,21 @@ int main(void) {
                 fprintf(stderr, "[ERROR] No se pudo abrir el archivo.\n");
                 break;
             }
-            /* Reemplazar contenido del GapBuffer */
             gap_free(&gb);
-            gap_init(&gb);
+            if (gap_init(&gb) != 0) {
+                fprintf(stderr, "Error reinicializando editor\n");
+                free(text);
+                break;
+            }
             for (ssize_t i = 0; i < len; i++) {
-                gap_insert(&gb, text[i]);
+                if (gap_insert(&gb, text[i]) != 0) {
+                    fprintf(stderr, "Error cargando carácter %zd\n", i);
+                    break;
+                }
             }
             free(text);
+            /* Limpiar estilos anteriores al cargar nuevo archivo */
+            style_count = 0;
             printf("[OK] Archivo cargado. %zd caracteres.\n", len);
             break;
         }
@@ -145,7 +240,7 @@ int main(void) {
             break;
 
         default:
-            printf("Opción no reconocida.\n");
+            printf("Opción no reconocida: '%c'\n", opcion);
         }
     }
 
